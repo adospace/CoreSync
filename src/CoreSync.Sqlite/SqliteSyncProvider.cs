@@ -10,7 +10,7 @@ using System.Threading.Tasks;
 
 namespace CoreSync.Sqlite
 {
-    public class SqliteSyncProvider : ISyncProvider
+    public class SqliteSyncProvider : ISyncProvider, IUnappliedItemsSource
     {
         private bool _initialized = false;
         private Guid _storeId;
@@ -33,11 +33,37 @@ namespace CoreSync.Sqlite
         public ProviderMode ProviderMode { get; }
         public string[]? SyncTableNames => Configuration.Tables.Select(_ => _.Name).ToArray();
 
+        /// <summary>
+        /// Gets the changes that the most recent <see cref="ApplyChangesAsync"/> call on this instance
+        /// committed without being able to write, after retrying them in later passes.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// Empty until a change set is applied, reset when the next one starts, and left empty when the
+        /// call throws (the transaction is rolled back, so nothing was committed). Conflicts that the
+        /// conflict resolution function chose to skip are not included: those are decisions, not failures.
+        /// </para>
+        /// <para>
+        /// The anchor still moves past these items, so an incremental synchronization will not send them
+        /// again. The usual cause is a downloaded row whose parent is neither in the store nor in the change
+        /// set; reinitializing the store from a fresh snapshot is the way to recover it. Each item is also
+        /// reported through <see cref="ISyncLogger.Error"/>, as before this property existed.
+        /// </para>
+        /// <para>
+        /// The value belongs to the instance, not to a call: read it after awaiting
+        /// <see cref="ApplyChangesAsync"/> (or <see cref="SyncAgent.SynchronizeAsync"/>) and do not apply
+        /// change sets concurrently on the same instance if you rely on it.
+        /// </para>
+        /// </remarks>
+        public IReadOnlyList<UnappliedSyncItem> UnappliedItems { get; private set; } = Array.Empty<UnappliedSyncItem>();
+
         public async Task<SyncAnchor> ApplyChangesAsync([NotNull] SyncChangeSet changeSet, [CanBeNull] Func<SyncItem, ConflictResolution>? onConflictFunc = null, CancellationToken cancellationToken = default)
         {
             Validate.NotNull(changeSet, nameof(changeSet));
             Validate.NotNullAnchor(changeSet.SourceAnchor, nameof(changeSet), nameof(changeSet.SourceAnchor));
             Validate.NotNull(changeSet.TargetAnchor, nameof(changeSet), nameof(changeSet.TargetAnchor));
+
+            UnappliedItems = Array.Empty<UnappliedSyncItem>();
 
             await InitializeStoreAsync(cancellationToken);
 
@@ -152,6 +178,11 @@ namespace CoreSync.Sqlite
                 // applied is not reported, and one that never is gets reported once with its cause.
                 // (SyncItem does not override Equals, so items are keyed by reference.)
                 var lastWriteErrors = new Dictionary<SyncItem, (ChangeType ChangeType, Exception Error, string CommandText)>();
+
+                // Operation last attempted for an item that was not handled without throwing (an insert
+                // that affected no row and found no existing row, for example), for UnappliedItems.
+                var lastUnhandledChangeTypes = new Dictionary<SyncItem, ChangeType>();
+                var unappliedItems = new List<UnappliedSyncItem>();
 
                 int pass = 0;
                 while (remainingItems.Count > 0)
@@ -309,6 +340,7 @@ namespace CoreSync.Sqlite
 
                         if (!itemHandled)
                         {
+                            lastUnhandledChangeTypes[item] = itemChangeType;
                             failedItems.Add(item);
                         }
                     }
@@ -324,6 +356,14 @@ namespace CoreSync.Sqlite
                                 if (lastWriteErrors.TryGetValue(failedItem, out var failure))
                                 {
                                     _logger?.Error($"Unable to {failure.ChangeType} item {failedItem} to store for table {failedItem.TableName}.{Environment.NewLine}{failure.Error}{Environment.NewLine}Generated SQL:{Environment.NewLine}{failure.CommandText}");
+                                    unappliedItems.Add(new UnappliedSyncItem(failedItem, failure.ChangeType, failure.Error));
+                                }
+                                else
+                                {
+                                    unappliedItems.Add(new UnappliedSyncItem(
+                                        failedItem,
+                                        lastUnhandledChangeTypes.TryGetValue(failedItem, out var attempted) ? attempted : failedItem.ChangeType,
+                                        null));
                                 }
                             }
                         }
@@ -360,6 +400,8 @@ namespace CoreSync.Sqlite
                 }
 
                 tr.Commit();
+
+                UnappliedItems = unappliedItems;
 
                 var resAnchor = new SyncAnchor(_storeId, version);
 
