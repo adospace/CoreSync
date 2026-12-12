@@ -10,7 +10,7 @@ using System.Threading.Tasks;
 
 namespace CoreSync.PostgreSQL
 {
-    public class PostgreSQLSyncProvider : ISyncProvider
+    public class PostgreSQLSyncProvider : ISyncProvider, IUnappliedItemsSource
     {
         private bool _initialized = false;
         private Guid _storeId;
@@ -33,11 +33,27 @@ namespace CoreSync.PostgreSQL
         public ProviderMode ProviderMode { get; }
         public string[]? SyncTableNames => Configuration.Tables.Select(_ => _.Name).ToArray();
 
+        /// <summary>
+        /// Gets the changes that the most recent <see cref="ApplyChangesAsync"/> call on this instance
+        /// committed without writing.
+        /// </summary>
+        /// <remarks>
+        /// A foreign key violation does not fail the change set: the write is rolled back to a savepoint, the
+        /// item is retried in later passes, where the rows it depends on may have been applied, and if it never
+        /// applies it is logged as a warning and committed past, as before this property existed. Those items
+        /// are listed here with the error, as are inserts that affected no row although the row does not exist
+        /// (without one). Any other write error fails the whole change set and is never listed here.
+        /// See <see cref="IUnappliedItemsSource.UnappliedItems"/> for when it is reset.
+        /// </remarks>
+        public IReadOnlyList<UnappliedSyncItem> UnappliedItems { get; private set; } = Array.Empty<UnappliedSyncItem>();
+
         public async Task<SyncAnchor> ApplyChangesAsync([NotNull] SyncChangeSet changeSet, [CanBeNull] Func<SyncItem, ConflictResolution>? onConflictFunc = null, CancellationToken cancellationToken = default)
         {
             Validate.NotNull(changeSet, nameof(changeSet));
             Validate.NotNullAnchor(changeSet.SourceAnchor, nameof(changeSet), nameof(changeSet.SourceAnchor));
             Validate.NotNull(changeSet.TargetAnchor, nameof(changeSet), nameof(changeSet.TargetAnchor));
+
+            UnappliedItems = Array.Empty<UnappliedSyncItem>();
 
             await InitializeStoreAsync(cancellationToken);
 
@@ -62,6 +78,13 @@ namespace CoreSync.PostgreSQL
                 var minVersion = await cmd.ExecuteLongScalarAsync(cancellationToken);
 
                 var remainingItems = changeSet.Items.ToList();
+
+                // For UnappliedItems: the operation last attempted for an item that was not handled, and the
+                // foreign key error that last blocked it.
+                var lastUnhandledChangeTypes = new Dictionary<SyncItem, ChangeType>();
+                var lastItemFailures = new Dictionary<SyncItem, Exception>();
+                var unappliedItems = new List<UnappliedSyncItem>();
+
                 int pass = 0;
                 while (remainingItems.Count > 0)
                 {
@@ -115,6 +138,7 @@ namespace CoreSync.PostgreSQL
                         {
                             // FK violation: rollback to savepoint so the transaction stays usable
                             await tr.RollbackAsync("sync_sp", cancellationToken);
+                            lastItemFailures[item] = ex;
                             _logger?.Warning($"[{_storeId}] FK violation applying {itemChangeType} on {item}, skipping: {ex.MessageText}");
                             affectedRows = 0;
                         }
@@ -202,6 +226,7 @@ namespace CoreSync.PostgreSQL
 
                         if (!itemHandled)
                         {
+                            lastUnhandledChangeTypes[item] = itemChangeType;
                             failedItems.Add(item);
                         }
                     }
@@ -211,6 +236,13 @@ namespace CoreSync.PostgreSQL
                         if (failedItems.Count > 0)
                         {
                             _logger?.Warning($"[{_storeId}] {failedItems.Count} item(s) could not be applied after {pass} pass(es) (possible unresolvable foreign key constraint)");
+                            foreach (var failedItem in failedItems)
+                            {
+                                unappliedItems.Add(new UnappliedSyncItem(
+                                    failedItem,
+                                    lastUnhandledChangeTypes.TryGetValue(failedItem, out var attempted) ? attempted : failedItem.ChangeType,
+                                    lastItemFailures.TryGetValue(failedItem, out var failure) ? failure : null));
+                            }
                         }
                         break;
                     }
@@ -235,6 +267,8 @@ namespace CoreSync.PostgreSQL
                 }
 
                 tr.Commit();
+
+                UnappliedItems = unappliedItems;
 
                 var resAnchor = new SyncAnchor(_storeId, version);
 

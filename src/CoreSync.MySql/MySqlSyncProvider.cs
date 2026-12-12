@@ -10,7 +10,7 @@ using System.Threading.Tasks;
 
 namespace CoreSync.MySql
 {
-    public class MySqlSyncProvider : ISyncProvider
+    public class MySqlSyncProvider : ISyncProvider, IUnappliedItemsSource
     {
         private bool _initialized;
         private Guid _storeId;
@@ -33,11 +33,28 @@ namespace CoreSync.MySql
         public ProviderMode ProviderMode { get; }
         public string[]? SyncTableNames => Configuration.Tables.Select(_ => _.Name).ToArray();
 
+        /// <summary>
+        /// Gets the changes that the most recent <see cref="ApplyChangesAsync"/> call on this instance
+        /// committed without writing.
+        /// </summary>
+        /// <remarks>
+        /// A foreign key violation does not fail the change set: an insert (INSERT IGNORE) reports it as a
+        /// warning, an update or delete is rolled back to a savepoint. The item is retried in later passes,
+        /// where the rows it depends on may have been applied, and if it never applies it is logged as a warning
+        /// and committed past, as before this property existed. Those items are listed here with the error, as
+        /// are inserts that affected no row for another reason (without one). Any other write error fails the
+        /// whole change set and is never listed here.
+        /// See <see cref="IUnappliedItemsSource.UnappliedItems"/> for when it is reset.
+        /// </remarks>
+        public IReadOnlyList<UnappliedSyncItem> UnappliedItems { get; private set; } = Array.Empty<UnappliedSyncItem>();
+
         public async Task<SyncAnchor> ApplyChangesAsync([NotNull] SyncChangeSet changeSet, [CanBeNull] Func<SyncItem, ConflictResolution>? onConflictFunc = null, CancellationToken cancellationToken = default)
         {
             Validate.NotNull(changeSet, nameof(changeSet));
             Validate.NotNullAnchor(changeSet.SourceAnchor, nameof(changeSet), nameof(changeSet.SourceAnchor));
             Validate.NotNull(changeSet.TargetAnchor, nameof(changeSet), nameof(changeSet.TargetAnchor));
+
+            UnappliedItems = Array.Empty<UnappliedSyncItem>();
 
             await InitializeStoreAsync(cancellationToken);
 
@@ -62,6 +79,13 @@ namespace CoreSync.MySql
                 var minVersion = await cmd.ExecuteLongScalarAsync(cancellationToken);
 
                 var remainingItems = changeSet.Items.ToList();
+
+                // For UnappliedItems: the operation last attempted for an item that was not handled, and the
+                // foreign key error that last blocked it.
+                var lastUnhandledChangeTypes = new Dictionary<SyncItem, ChangeType>();
+                var lastItemFailures = new Dictionary<SyncItem, Exception>();
+                var unappliedItems = new List<UnappliedSyncItem>();
+
                 int pass = 0;
 
                 while (remainingItems.Count > 0)
@@ -99,6 +123,15 @@ namespace CoreSync.MySql
                             {
                                 await ExecuteSavepointCommandAsync(connection, tr, "SAVEPOINT sync_sp", cancellationToken);
                                 affectedRows = await cmd.ExecuteNonQueryAsync(cancellationToken);
+
+                                if (affectedRows == 0 && itemChangeType == ChangeType.Insert &&
+                                    await GetForeignKeyWarningAsync(connection, tr, cancellationToken) is { } foreignKeyWarning)
+                                {
+                                    // INSERT IGNORE turns a foreign key violation into a warning (read before the
+                                    // next statement clears it): keep it as the item's error for UnappliedItems.
+                                    lastItemFailures[item] = new InvalidOperationException(foreignKeyWarning);
+                                }
+
                                 await ExecuteSavepointCommandAsync(connection, tr, "RELEASE SAVEPOINT sync_sp", cancellationToken);
 
                                 if (affectedRows > 0)
@@ -114,6 +147,7 @@ namespace CoreSync.MySql
                         catch (MySqlException ex) when (ex.Number == 1451 || ex.Number == 1452)
                         {
                             await ExecuteSavepointCommandAsync(connection, tr, "ROLLBACK TO SAVEPOINT sync_sp", cancellationToken);
+                            lastItemFailures[item] = ex;
                             _logger?.Warning($"[{_storeId}] FK violation applying {itemChangeType} on {item}, skipping: {ex.Message}");
                             affectedRows = 0;
                         }
@@ -193,6 +227,7 @@ namespace CoreSync.MySql
 
                         if (!itemHandled)
                         {
+                            lastUnhandledChangeTypes[item] = itemChangeType;
                             failedItems.Add(item);
                         }
                     }
@@ -202,6 +237,13 @@ namespace CoreSync.MySql
                         if (failedItems.Count > 0)
                         {
                             _logger?.Warning($"[{_storeId}] {failedItems.Count} item(s) could not be applied after {pass} pass(es) (possible unresolvable foreign key constraint)");
+                            foreach (var failedItem in failedItems)
+                            {
+                                unappliedItems.Add(new UnappliedSyncItem(
+                                    failedItem,
+                                    lastUnhandledChangeTypes.TryGetValue(failedItem, out var attempted) ? attempted : failedItem.ChangeType,
+                                    lastItemFailures.TryGetValue(failedItem, out var failure) ? failure : null));
+                            }
                         }
 
                         break;
@@ -226,6 +268,8 @@ namespace CoreSync.MySql
                 }
 
                 await tr.CommitAsync(cancellationToken);
+
+                UnappliedItems = unappliedItems;
 
                 var resAnchor = new SyncAnchor(_storeId, version);
                 _logger?.Info($"[{_storeId}] Completed ApplyChanges(resAnchor={resAnchor}) in {(DateTime.Now - now).TotalMilliseconds}ms");
@@ -895,6 +939,25 @@ VALUES ('{table.Name}', '{op[0]}', {rowReference}.`{table.PrimaryColumnName}`)";
             {
                 cmd.Parameters.Add(new MySqlParameter(syncFilterParameter.Name, syncFilterParameter.Value));
             }
+        }
+
+        // ER_NO_REFERENCED_ROW_2 / ER_ROW_IS_REFERENCED_2, raised as warnings by INSERT IGNORE.
+        private static async Task<string?> GetForeignKeyWarningAsync(MySqlConnection connection, MySqlTransaction transaction, CancellationToken cancellationToken)
+        {
+            using var warningsCmd = connection.CreateCommand();
+            warningsCmd.Transaction = transaction;
+            warningsCmd.CommandText = "SHOW WARNINGS";
+            using var reader = await warningsCmd.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                var code = Convert.ToInt32(reader["Code"]);
+                if (code == 1452 || code == 1451)
+                {
+                    return Convert.ToString(reader["Message"]);
+                }
+            }
+
+            return null;
         }
 
         private static async Task ExecuteSavepointCommandAsync(MySqlConnection connection, MySqlTransaction transaction, string commandText, CancellationToken cancellationToken)

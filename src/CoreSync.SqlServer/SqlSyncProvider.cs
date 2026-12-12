@@ -11,7 +11,7 @@ using System.Threading.Tasks;
 
 namespace CoreSync.SqlServer
 {
-    public class SqlSyncProvider : ISyncProvider
+    public class SqlSyncProvider : ISyncProvider, IUnappliedItemsSource
     {
         private bool _initialized = false;
         private Guid _storeId;
@@ -34,11 +34,28 @@ namespace CoreSync.SqlServer
         public ProviderMode ProviderMode { get; }
         public string[]? SyncTableNames => Configuration.Tables.Select(_ => _.Name).ToArray();
 
+        /// <summary>
+        /// Gets the changes that the most recent <see cref="ApplyChangesAsync"/> call on this instance
+        /// committed without writing.
+        /// </summary>
+        /// <remarks>
+        /// A foreign key violation does not fail the change set: the statement's TRY/CATCH turns it into a
+        /// message, the item is retried in later passes, where the rows it depends on may have been applied,
+        /// and if it never applies it is logged as a warning and committed past, as before this property
+        /// existed. Those items are listed here with the error, as are inserts that affected no row although
+        /// the row does not exist (without one). Any other write error fails the whole change set and is never
+        /// listed here.
+        /// See <see cref="IUnappliedItemsSource.UnappliedItems"/> for when it is reset.
+        /// </remarks>
+        public IReadOnlyList<UnappliedSyncItem> UnappliedItems { get; private set; } = Array.Empty<UnappliedSyncItem>();
+
         public async Task<SyncAnchor> ApplyChangesAsync([NotNull] SyncChangeSet changeSet, Func<SyncItem, ConflictResolution>? onConflictFunc = null, CancellationToken cancellationToken = default)
         {
             Validate.NotNull(changeSet, nameof(changeSet));
             Validate.NotNullAnchor(changeSet.SourceAnchor, nameof(changeSet), nameof(changeSet.SourceAnchor));
             Validate.NotNull(changeSet.TargetAnchor, nameof(changeSet), nameof(changeSet.TargetAnchor));
+
+            UnappliedItems = Array.Empty<UnappliedSyncItem>();
 
             await InitializeStoreAsync(cancellationToken);
 
@@ -79,6 +96,13 @@ namespace CoreSync.SqlServer
                     cmd.Parameters.Clear();
 
                     var remainingItems = changeSet.Items.ToList();
+
+                    // For UnappliedItems: the operation last attempted for an item that was not handled, and the
+                    // foreign key error that last blocked it.
+                    var lastUnhandledChangeTypes = new Dictionary<SyncItem, ChangeType>();
+                    var lastItemFailures = new Dictionary<SyncItem, Exception>();
+                    var unappliedItems = new List<UnappliedSyncItem>();
+
                     int pass = 0;
                     while (remainingItems.Count > 0)
                     {
@@ -107,6 +131,7 @@ namespace CoreSync.SqlServer
                             cmd.Parameters.Add(new SqlParameter("@last_sync_version", changeSet.TargetAnchor.Version));
                             cmd.Parameters.Add(new SqlParameter("@sync_force_write", syncForceWrite));
 
+                            var messagesBeforeWrite = messageLog.Count;
                             int affectedRows;
 
                             try
@@ -126,6 +151,12 @@ namespace CoreSync.SqlServer
                                     Kind = SyncFailureKind.DataError,
                                     TableName = item.TableName
                                 };
+                            }
+
+                            if (affectedRows == 0 && messageLog.Count > messagesBeforeWrite)
+                            {
+                                // The statement's CATCH block printed the error instead of raising it.
+                                lastItemFailures[item] = new InvalidOperationException(string.Join(Environment.NewLine, messageLog.Skip(messagesBeforeWrite).Select(_ => _.Message)));
                             }
 
                             if (affectedRows == 0)
@@ -198,6 +229,7 @@ namespace CoreSync.SqlServer
 
                             if (!itemHandled)
                             {
+                                lastUnhandledChangeTypes[item] = itemChangeType;
                                 failedItems.Add(item);
                             }
                         }
@@ -207,6 +239,13 @@ namespace CoreSync.SqlServer
                             if (failedItems.Count > 0)
                             {
                                 _logger?.Warning($"[{_storeId}] {failedItems.Count} item(s) could not be applied after {pass} pass(es) (possible unresolvable foreign key constraint)");
+                                foreach (var failedItem in failedItems)
+                                {
+                                    unappliedItems.Add(new UnappliedSyncItem(
+                                        failedItem,
+                                        lastUnhandledChangeTypes.TryGetValue(failedItem, out var attempted) ? attempted : failedItem.ChangeType,
+                                        lastItemFailures.TryGetValue(failedItem, out var failure) ? failure : null));
+                                }
                             }
                             break;
                         }
@@ -228,6 +267,8 @@ namespace CoreSync.SqlServer
                     }
 
                     tr.Commit();
+
+                    UnappliedItems = unappliedItems;
 
                     var resAnchor = new SyncAnchor(_storeId, version);
 

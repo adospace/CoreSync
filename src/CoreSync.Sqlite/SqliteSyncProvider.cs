@@ -10,7 +10,7 @@ using System.Threading.Tasks;
 
 namespace CoreSync.Sqlite
 {
-    public class SqliteSyncProvider : ISyncProvider
+    public class SqliteSyncProvider : ISyncProvider, IUnappliedItemsSource
     {
         private bool _initialized = false;
         private Guid _storeId;
