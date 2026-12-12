@@ -153,10 +153,24 @@ namespace CoreSync.SqlServer
                                 };
                             }
 
-                            if (affectedRows == 0 && messageLog.Count > messagesBeforeWrite)
+                            // The statement's CATCH block prints the error instead of raising it.
+                            var writeFailed = affectedRows == 0 && messageLog.Count > messagesBeforeWrite;
+                            if (writeFailed)
                             {
-                                // The statement's CATCH block printed the error instead of raising it.
                                 lastItemFailures[item] = new InvalidOperationException(string.Join(Environment.NewLine, messageLog.Skip(messagesBeforeWrite).Select(_ => _.Message)));
+                            }
+
+                            if (writeFailed && itemChangeType != ChangeType.Insert)
+                            {
+                                // The update or delete statement itself failed (typically a foreign key, e.g. a parent delete
+                                // that arrives before the delete of a child row that does not cascade). This is not a conflict:
+                                // retrying it with force-write fails the same way, and the delete branch below would then take it
+                                // for an already deleted row and drop it. Queue it for the next pass instead, where the rows
+                                // blocking it may have been applied; if it never applies it ends up in UnappliedItems.
+                                _logger?.Warning($"[{_storeId}] Unable to {itemChangeType} item {item} on table {table} (pass {pass}), will retry: {lastItemFailures[item].Message}");
+                                lastUnhandledChangeTypes[item] = itemChangeType;
+                                failedItems.Add(item);
+                                continue;
                             }
 
                             if (affectedRows == 0)

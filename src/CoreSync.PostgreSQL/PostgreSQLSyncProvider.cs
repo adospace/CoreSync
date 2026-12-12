@@ -113,6 +113,7 @@ namespace CoreSync.PostgreSQL
                         cmd.Parameters.Add(new NpgsqlParameter { Value = changeSet.TargetAnchor.Version });
 
                         int affectedRows = 0;
+                        var writeFailed = false;
 
                         try
                         {
@@ -139,6 +140,7 @@ namespace CoreSync.PostgreSQL
                             // FK violation: rollback to savepoint so the transaction stays usable
                             await tr.RollbackAsync("sync_sp", cancellationToken);
                             lastItemFailures[item] = ex;
+                            writeFailed = true;
                             _logger?.Warning($"[{_storeId}] FK violation applying {itemChangeType} on {item}, skipping: {ex.MessageText}");
                             affectedRows = 0;
                         }
@@ -150,6 +152,19 @@ namespace CoreSync.PostgreSQL
                                 Kind = SyncFailureKind.DataError,
                                 TableName = item.TableName
                             };
+                        }
+
+                        if (writeFailed && itemChangeType != ChangeType.Insert)
+                        {
+                            // The update or delete statement itself failed (typically a foreign key, e.g. a parent delete
+                            // that arrives before the delete of a child row that does not cascade). This is not a conflict:
+                            // retrying it with force-write fails the same way, and the delete branch below would then take it
+                            // for an already deleted row and drop it. Queue it for the next pass instead, where the rows
+                            // blocking it may have been applied; if it never applies it ends up in UnappliedItems.
+                            _logger?.Warning($"[{_storeId}] Unable to {itemChangeType} item {item} on table {table} (pass {pass}), will retry: {lastItemFailures[item].Message}");
+                            lastUnhandledChangeTypes[item] = itemChangeType;
+                            failedItems.Add(item);
+                            continue;
                         }
 
                         if (affectedRows == 0)
