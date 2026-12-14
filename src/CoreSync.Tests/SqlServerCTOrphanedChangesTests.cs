@@ -182,6 +182,9 @@ public class SqlServerCTOrphanedChangesTests
 
             var ex = await Should.ThrowAsync<Exception>(() => provider.ApplyChangesAsync(changeSet));
             FindSqlException(ex)!.Number.ShouldBe(547);
+
+            // Rolled back: nothing was committed past.
+            provider.UnappliedItems.ShouldBeEmpty();
         });
     }
 
@@ -217,6 +220,11 @@ public class SqlServerCTOrphanedChangesTests
             logger.Warnings.Count(_ => _.Contains("Discarding Insert on Samples") && _.Contains("FK_Samples_Surveys")).ShouldBe(1);
             logger.Warnings.Count(_ => _.Contains("Discarding Insert on Catches") && _.Contains("FK_Catches_Samples")).ShouldBe(1);
             logger.Warnings.ShouldContain(_ => _.Contains("Walleye"));
+
+            // The discarded rows are listed with the constraint error that blocked them.
+            provider.UnappliedItems.Select(_ => _.TableName).OrderBy(_ => _).ShouldBe(new[] { "Catches", "Samples" });
+            provider.UnappliedItems.ShouldAllBe(_ => _.AttemptedChangeType == ChangeType.Insert);
+            provider.UnappliedItems.ShouldAllBe(_ => FindSqlException(_.Error!) != null && FindSqlException(_.Error!)!.Number == 547);
         });
     }
 
